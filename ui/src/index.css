@@ -1,0 +1,52 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html {
+    font-family: 'Inter', system-ui, sans-serif;
+    background-color: #0B1220;
+    color: #E6EAF2;
+  }
+  h1, h2, h3, h4 {
+    font-family: 'Space Grotesk', sans-serif;
+  }
+  *:focus-visible {
+    outline: 2px solid #3B82F6;
+    outline-offset: 2px;
+    border-radius: 4px;
+  }
+}
+
+/* ── Calling pulse (only when not prefers-reduced-motion) ─────────────── */
+@keyframes calling-pulse {
+  0%, 100% { opacity: 1; }
+  50%       { opacity: 0.35; }
+}
+@keyframes ring-pulse {
+  0%   { transform: scale(1);   opacity: 0.6; }
+  100% { transform: scale(2.4); opacity: 0; }
+}
+@keyframes slide-in-top {
+  from { opacity: 0; transform: translateY(-10px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+@keyframes highlight-flash {
+  0%   { background-color: rgba(251,191,36,0.18); }
+  100% { background-color: transparent; }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .animate-calling-pulse { animation: calling-pulse 1.2s ease-in-out infinite; }
+  .animate-ring-pulse    { animation: ring-pulse   1.4s ease-out infinite; }
+  .animate-slide-in      { animation: slide-in-top 150ms ease-out both; }
+  .animate-highlight     { animation: highlight-flash 1s ease-out both; }
+}
+
+/* ── Tabular numbers ──────────────────────────────────────────────────── */
+.tabular { font-variant-numeric: tabular-nums; }
+
+/* ── Scrollbar styling ────────────────────────────────────────────────── */
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-track { background: #0B1220; }
+::-webkit-scrollbar-thumb { background: #24314D; border-radius: 3px; }

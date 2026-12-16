@@ -4,7 +4,11 @@
   "description": "Voice AI dispatcher that finds blood donors in minutes",
   "scripts": {
     "dev": "tsx watch src/server.ts",
+    "dev:ui": "cd ui && npm run dev",
+    "dev:all": "start \"BloodLine API\" cmd /c npm run dev & start \"BloodLine UI\" cmd /c npm run dev:ui",
     "build": "tsc",
+    "build:ui": "cd ui && npm run build",
+    "build:all": "npm run build:ui && npm run build",
     "start": "node dist/server.js",
     "seed": "tsx seeds/seed.ts"
   },
