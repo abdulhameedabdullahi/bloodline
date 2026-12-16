@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Try BloodLine</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: system-ui, sans-serif; background: #0f1117; color: #e2e8f0; min-height: 100vh; }
+    header { background: #c53030; padding: 14px 24px; display: flex; align-items: center; gap: 12px; }
+    header h1 { font-size: 1.3rem; font-weight: 700; }
+    a { color: #63b3ed; text-decoration: none; }
+    main { max-width: 600px; margin: 40px auto; padding: 0 24px; }
+    h2 { font-size: 1.1rem; font-weight: 700; margin-bottom: 16px; }
+    p { color: #a0aec0; font-size: 0.9rem; margin-bottom: 20px; line-height: 1.6; }
+    .card { background: #1a202c; border: 1px solid #2d3748; border-radius: 10px; padding: 24px; margin-bottom: 24px; }
+    label { display: block; font-size: 0.85rem; color: #718096; margin-bottom: 6px; margin-top: 14px; }
+    label:first-of-type { margin-top: 0; }
+    input, select { width: 100%; background: #0f1117; border: 1px solid #2d3748; border-radius: 6px; color: #e2e8f0; padding: 10px 12px; font-size: 0.95rem; }
+    input:focus, select:focus { outline: 2px solid #c53030; border-color: transparent; }
+    button { width: 100%; margin-top: 18px; background: #c53030; color: #fff; border: none; border-radius: 8px; padding: 12px; font-size: 1rem; font-weight: 600; cursor: pointer; }
+    button:hover { background: #9b2c2c; }
+    button:disabled { background: #2d3748; color: #718096; cursor: not-allowed; }
+    .info { background: #1a365d; border: 1px solid #2b6cb0; border-radius: 8px; padding: 14px 18px; font-size: 0.85rem; color: #bee3f8; margin-top: 20px; line-height: 1.6; }
+    .steps { counter-reset: step; list-style: none; }
+    .steps li { counter-increment: step; padding: 10px 0 10px 36px; position: relative; border-bottom: 1px solid #2d3748; color: #a0aec0; font-size: 0.9rem; }
+    .steps li:last-child { border: none; }
+    .steps li::before { content: counter(step); position: absolute; left: 0; top: 10px; background: #c53030; color: #fff; width: 22px; height: 22px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 0.75rem; font-weight: 700; }
+    code { background: #0f1117; padding: 2px 6px; border-radius: 4px; font-size: 0.85em; color: #68d391; }
+  </style>
+</head>
+<body>
+  <header>
+    <span>🩸</span>
+    <h1>Try BloodLine</h1>
+    <a href="/" style="color:#fff;font-size:0.85rem;margin-left:auto;">← Dashboard</a>
+  </header>
+
+  <main>
+    <p>
+      BloodLine is a voice AI dispatcher that finds blood donors in minutes.
+      A nurse calls one number, BloodLine phones matching donors in parallel, and calls the nurse back with names and arrival times.
+    </p>
+
+    <div class="card">
+      <h2>Register as a test donor</h2>
+      <p>Enter your details below. BloodLine will call your phone when a demo request is triggered.</p>
+
+      <form id="donor-form">
+        <label>First name</label>
+        <input type="text" name="first_name" placeholder="Aisha" required />
+
+        <label>Phone (E.164 format, e.g. +12025551234)</label>
+        <input type="tel" name="phone" placeholder="+12025551234" required />
+
+        <label>Blood group</label>
+        <select name="declared_blood_group" required>
+          <option value="">Select…</option>
+          <option>O-</option><option>O+</option>
+          <option>A-</option><option>A+</option>
+          <option>B-</option><option>B+</option>
+          <option>AB-</option><option>AB+</option>
+        </select>
+
+        <label>Sex</label>
+        <select name="sex" required>
+          <option value="">Select…</option>
+          <option value="M">Male</option>
+          <option value="F">Female</option>
+        </select>
+
+        <label>Birth year</label>
+        <input type="number" name="birth_year" placeholder="1990" min="1959" max="2007" required />
+
+        <label>Weight (kg)</label>
+        <input type="number" name="weight_kg" placeholder="68" min="50" required />
+
+        <button type="submit" id="signup-btn">Register as donor</button>
+      </form>
+      <div id="signup-result"></div>
+    </div>
+
+    <div class="card">
+      <h2>How to trigger a demo request</h2>
+      <ol class="steps">
+        <li>Register your phone as a donor above (or update an existing donor's phone in the seed).</li>
+        <li>Call the BloodLine hospital number shown below from a registered hospital phone.</li>
+        <li>Enter the hospital PIN: <code>1234</code></li>
+        <li>Say: <em>"Two units O-positive, urgent, maternity ward, Nurse Zainab."</em></li>
+        <li>Confirm when BloodLine reads it back.</li>
+        <li>Your phone will ring within seconds — play the donor role!</li>
+        <li>Watch the <a href="/">dashboard</a> update live.</li>
+      </ol>
+
+      <div id="hospital-info" class="info">Loading hospital numbers…</div>
+    </div>
+
+    <div class="card">
+      <h2>In-browser phone (coming soon)</h2>
+      <p>
+        A Twilio Voice SDK integration will let judges receive donor calls directly in this browser tab, without needing a phone.
+        This requires a Twilio Access Token endpoint — add it in <code>src/routes/api.ts</code>.
+      </p>
+    </div>
+  </main>
+
+  <script>
+    // Load hospital info
+    fetch('/api/hospitals').then(r => r.json()).then(hospitals => {
+      const info = document.getElementById('hospital-info');
+      if (!hospitals.length) { info.textContent = 'No hospitals seeded yet. Run: npm run seed'; return; }
+      info.innerHTML = hospitals.map(h =>
+        `<strong>${h.name}</strong><br>
+         Address: ${h.address}<br>
+         Call the number registered for this hospital and use PIN <code style="background:#0f1117;padding:2px 6px;border-radius:4px;color:#68d391">1234</code>`
+      ).join('<hr style="border-color:#2b6cb0;margin:10px 0">');
+    });
+
+    // Donor signup
+    document.getElementById('donor-form').addEventListener('submit', async e => {
+      e.preventDefault();
+      const btn = document.getElementById('signup-btn');
+      const result = document.getElementById('signup-result');
+      btn.disabled = true;
+      btn.textContent = 'Registering…';
+
+      const data = Object.fromEntries(new FormData(e.target));
+      data.birth_year = parseInt(data.birth_year);
+      data.weight_kg  = parseFloat(data.weight_kg);
+      data.lat = 11.9986;
+      data.lng = 8.5017;
+
+      const res = await fetch('/api/donors', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(data),
+      });
+      const json = await res.json();
+
+      if (json.success) {
+        result.innerHTML = '<div style="color:#68d391;margin-top:14px;font-size:0.9rem">✓ Registered! Your phone will ring when a matching blood request is triggered.</div>';
+        btn.textContent = 'Registered';
+      } else {
+        result.innerHTML = `<div style="color:#fc8181;margin-top:14px;font-size:0.9rem">Error: ${json.error}</div>`;
+        btn.disabled = false;
+        btn.textContent = 'Register as donor';
+      }
+    });
+  </script>
+</body>
+</html>

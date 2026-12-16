@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BloodLine — Live Dashboard</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: system-ui, sans-serif; background: #0f1117; color: #e2e8f0; min-height: 100vh; }
+    header { background: #c53030; padding: 14px 24px; display: flex; align-items: center; gap: 12px; }
+    header h1 { font-size: 1.3rem; font-weight: 700; letter-spacing: 0.5px; }
+    .dot { width: 10px; height: 10px; border-radius: 50%; background: #68d391; animation: pulse 1.5s infinite; margin-left: auto; }
+    @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.4} }
+    .metrics { display: flex; gap: 12px; padding: 16px 24px; flex-wrap: wrap; }
+    .metric { background: #1a202c; border: 1px solid #2d3748; border-radius: 8px; padding: 12px 20px; min-width: 120px; }
+    .metric .val { font-size: 2rem; font-weight: 700; color: #fff; }
+    .metric .lbl { font-size: 0.75rem; color: #718096; margin-top: 2px; }
+    main { padding: 0 24px 24px; }
+    h2 { font-size: 0.85rem; font-weight: 600; color: #718096; letter-spacing: 1px; text-transform: uppercase; margin: 20px 0 10px; }
+    .request-card { background: #1a202c; border: 1px solid #2d3748; border-radius: 10px; margin-bottom: 16px; overflow: hidden; }
+    .req-header { display: flex; gap: 12px; align-items: center; padding: 14px 18px; }
+    .blood-badge { background: #c53030; color: #fff; font-weight: 700; font-size: 1rem; padding: 4px 10px; border-radius: 6px; }
+    .req-meta { flex: 1; }
+    .req-meta .title { font-weight: 600; font-size: 0.95rem; }
+    .req-meta .sub { font-size: 0.8rem; color: #718096; margin-top: 2px; }
+    .status-pill { font-size: 0.75rem; font-weight: 600; padding: 3px 10px; border-radius: 999px; }
+    .pill-open { background: #2b6cb0; color: #bee3f8; }
+    .pill-filled { background: #276749; color: #9ae6b4; }
+    .pill-escalated { background: #744210; color: #fbd38d; }
+    .pill-cancelled { background: #2d3748; color: #718096; }
+    .donor-list { border-top: 1px solid #2d3748; padding: 0 18px 14px; }
+    .donor-row { display: flex; gap: 10px; align-items: center; padding: 8px 0; border-bottom: 1px solid #1a202c; font-size: 0.85rem; }
+    .donor-row:last-child { border-bottom: none; }
+    .d-name { font-weight: 600; min-width: 90px; }
+    .d-status { min-width: 80px; }
+    .d-eta { color: #68d391; }
+    .d-decline { color: #fc8181; font-size: 0.78rem; }
+    .s-ringing { color: #f6e05e; }
+    .s-talking { color: #90cdf4; }
+    .s-confirmed { color: #68d391; }
+    .s-declined { color: #fc8181; }
+    .s-voicemail { color: #718096; }
+    .s-no_answer { color: #718096; }
+    .s-queued { color: #718096; }
+    .escalation-banner { background: #744210; border: 1px solid #c05621; border-radius: 8px; padding: 12px 18px; margin-bottom: 10px; color: #fbd38d; }
+    .empty { color: #718096; font-size: 0.9rem; padding: 20px; text-align: center; }
+    a { color: #63b3ed; text-decoration: none; }
+    a:hover { text-decoration: underline; }
+  </style>
+</head>
+<body>
+  <header>
+    <span>🩸</span>
+    <h1>BloodLine</h1>
+    <a href="/try.html" style="color:#fff;font-size:0.85rem;margin-left:8px;">Try it →</a>
+    <span class="dot" id="dot" title="WebSocket status"></span>
+  </header>
+
+  <div class="metrics" id="metrics">
+    <div class="metric"><div class="val" id="m-calls">—</div><div class="lbl">Calls made</div></div>
+    <div class="metric"><div class="val" id="m-confirmed">—</div><div class="lbl">Donors confirmed</div></div>
+    <div class="metric"><div class="val" id="m-accept">—</div><div class="lbl">Acceptance %</div></div>
+    <div class="metric"><div class="val" id="m-voicemail">—</div><div class="lbl">Voicemails</div></div>
+    <div class="metric"><div class="val" id="m-requests">—</div><div class="lbl">Requests</div></div>
+    <div class="metric"><div class="val" id="m-filled">—</div><div class="lbl">Filled</div></div>
+  </div>
+
+  <main>
+    <h2>Blood Requests</h2>
+    <div id="request-list"><div class="empty">No requests yet.</div></div>
+  </main>
+
+  <script>
+    const REFRESH_MS = 4000;
+    let ws, wsRetryTimer;
+
+    async function fetchRequests() {
+      const [reqs, metrics] = await Promise.all([
+        fetch('/api/requests').then(r => r.json()),
+        fetch('/api/metrics').then(r => r.json()),
+      ]);
+      renderMetrics(metrics);
+      renderRequests(reqs);
+    }
+
+    function renderMetrics(m) {
+      document.getElementById('m-calls').textContent     = m.total_calls;
+      document.getElementById('m-confirmed').textContent = m.confirmed;
+      document.getElementById('m-accept').textContent    = m.acceptance_rate + '%';
+      document.getElementById('m-voicemail').textContent = m.voicemails;
+      document.getElementById('m-requests').textContent  = m.total_requests;
+      document.getElementById('m-filled').textContent    = m.filled_requests;
+    }
+
+    function statusPill(s) {
+      return `<span class="status-pill pill-${s}">${s}</span>`;
+    }
+
+    async function renderRequests(requests) {
+      const list = document.getElementById('request-list');
+      if (!requests.length) { list.innerHTML = '<div class="empty">No requests yet.</div>'; return; }
+
+      const cards = await Promise.all(requests.map(async r => {
+        const donors = await fetch(`/api/requests/${r.id}/donors`).then(x => x.json());
+        const donorRows = donors.map(d => {
+          const eta = d.eta_minutes ? `<span class="d-eta">~${d.eta_minutes}m</span>` : '';
+          const reason = d.decline_reason ? `<span class="d-decline">${d.decline_reason}</span>` : '';
+          const journey = d.journey_stage ? `<span style="color:#a0aec0;font-size:0.78rem">${d.journey_stage}</span>` : '';
+          return `<div class="donor-row">
+            <span class="d-name">${d.first_name}</span>
+            <span class="d-status s-${d.status}">${d.status}</span>
+            <span>${d.role === 'backup' ? '(backup)' : ''}</span>
+            ${eta}${reason}${journey}
+          </div>`;
+        }).join('');
+
+        const escalation = r.status === 'escalated'
+          ? `<div class="escalation-banner">⚠️ Escalated to coordinator — ${r.escalation_reason ?? ''}</div>`
+          : '';
+
+        return `<div class="request-card">
+          <div class="req-header">
+            <span class="blood-badge">${r.blood_group}</span>
+            <div class="req-meta">
+              <div class="title">${r.hospital_name} · ${r.ward}</div>
+              <div class="sub">${r.units_needed} unit${r.units_needed > 1 ? 's' : ''} · ${r.urgency} · ${r.authorised_by} · ${new Date(r.created_at).toLocaleTimeString()}</div>
+            </div>
+            ${statusPill(r.status)}
+          </div>
+          <div class="donor-list">
+            ${escalation}
+            ${r.confirmed_count > 0 || donors.length > 0 ? donorRows : '<div style="color:#718096;font-size:0.85rem;padding:8px 0">No donor contacts yet.</div>'}
+          </div>
+        </div>`;
+      }));
+
+      list.innerHTML = cards.join('');
+    }
+
+    function connectWS() {
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      ws = new WebSocket(`${proto}//${location.host}/ws`);
+
+      ws.onopen = () => {
+        document.getElementById('dot').style.background = '#68d391';
+        clearInterval(wsRetryTimer);
+      };
+      ws.onmessage = () => fetchRequests(); // Any event → refresh
+      ws.onclose = () => {
+        document.getElementById('dot').style.background = '#fc8181';
+        wsRetryTimer = setTimeout(connectWS, 3000);
+      };
+    }
+
+    fetchRequests();
+    setInterval(fetchRequests, REFRESH_MS);
+    connectWS();
+  </script>
+</body>
+</html>
