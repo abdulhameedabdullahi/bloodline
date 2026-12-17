@@ -1,5 +1,6 @@
 import type Anthropic from '@anthropic-ai/sdk';
 import { v4 as uuidv4 } from 'uuid';
+import crypto from 'crypto';
 import twilio from 'twilio';
 import { getDB, runTransaction } from '../db';
 import { broadcastToAll } from '../ws';
@@ -40,6 +41,7 @@ RULES:
 - Always confirm arrival time back to the donor.
 - Never give medical advice. NEVER pressure the donor.
 - Nigerian phrases: "I dey come" = willing to come; "small time" = shortly; "network is bad" = repeat.
+- "Stop calling me" or "remove my number" → call opt_out immediately, say "Noted, we'll remove you from future calls. Thank you."
 
 TOOL ORDER: save_readiness → then confirm_donor OR decline_donor → then send_directions_sms (only on confirm).`;
 }
@@ -86,8 +88,17 @@ export const DONOR_TOOLS: Anthropic.Tool[] = [
     },
   },
   {
+    name: 'opt_out',
+    description: 'Permanently opt out the donor from all future BloodLine calls.',
+    input_schema: {
+      type: 'object' as const,
+      properties: {},
+      required: [],
+    },
+  },
+  {
     name: 'send_directions_sms',
-    description: 'Send an SMS with the hospital address and map link to the confirmed donor.',
+    description: 'Send an SMS with the hospital address and a tracking link to the confirmed donor. Always call this after confirm_donor.',
     input_schema: {
       type: 'object' as const,
       properties: {},
@@ -154,7 +165,6 @@ export async function executeDonorTool(
     case 'confirm_donor': {
       const { eta_minutes, condition } = input;
 
-      // Atomic: assign role based on current confirmed count
       const result = runTransaction((): { success: boolean; role: string; targetMet: boolean; error?: string } => {
         const req = db.prepare("SELECT * FROM requests WHERE id = ? AND status = 'open'").get(session.requestId) as any;
         if (!req) return { success: false, role: '', targetMet: false, error: 'Request no longer open' };
@@ -206,11 +216,30 @@ export async function executeDonorTool(
       return { content: JSON.stringify({ success: true }), endCall: true };
     }
 
+    case 'opt_out': {
+      db.prepare('UPDATE donors SET opted_out = 1 WHERE id = ?').run(session.donorId);
+      db.prepare(
+        "UPDATE call_attempts SET status='declined', decline_reason='opted_out', ended_at=datetime('now') WHERE id=?"
+      ).run(session.attemptId);
+      broadcastToAll({ type: 'donor_declined', attemptId: session.attemptId, donorId: session.donorId, requestId: session.requestId, reason: 'opted_out' });
+      setImmediate(() => callNextBatch(session.requestId));
+      return { content: JSON.stringify({ success: true }), endCall: true };
+    }
+
     case 'send_directions_sms': {
+      const token = crypto.randomBytes(16).toString('hex');
+      db.prepare("UPDATE call_attempts SET sms_token = ? WHERE id = ?").run(token, session.attemptId);
+
+      const baseUrl = process.env.BASE_URL ?? 'http://localhost:3000';
+      const linkUrl = `${baseUrl}/#/d/${token}`;
+      const mapUrl = `https://maps.google.com/?q=${encodeURIComponent(session.hospitalAddress)}`;
+
       const body =
-        `Thank you for agreeing to donate! Please go to:\n${session.hospitalAddress}\n\n` +
-        `Map: https://maps.google.com/?q=${encodeURIComponent(session.hospitalAddress)}\n\n` +
-        `Please eat before coming. Reply STOP to opt out.`;
+        `Thank you for agreeing to donate at ${session.hospitalName}!\n\n` +
+        `Directions and journey updates:\n${linkUrl}\n\n` +
+        `Map: ${mapUrl}\n\n` +
+        `Please eat before coming. Tap the link above to update your status if plans change.`;
+
       try {
         const client = twilio(process.env.TWILIO_ACCOUNT_SID, process.env.TWILIO_AUTH_TOKEN);
         await client.messages.create({
@@ -218,11 +247,11 @@ export async function executeDonorTool(
           from: process.env.TWILIO_PHONE_NUMBER!,
           body,
         });
-        return { content: JSON.stringify({ success: true }) };
       } catch (err) {
         console.error('[SMS] directions failed:', err);
-        return { content: JSON.stringify({ success: false, error: String(err) }) };
       }
+      // Always end the call after directions, even if SMS failed
+      return { content: JSON.stringify({ success: true }), endCall: true };
     }
 
     default:

@@ -5,13 +5,21 @@ import { scoreDonor } from './matching';
 import { broadcastToAll } from '../ws';
 import type { BloodRequest, Donor } from '../types';
 
-const BATCH_SIZE = parseInt(process.env.BATCH_SIZE ?? '2');
-const MAX_SEARCH_RADIUS_KM = 40;
-const ESCALATION_BATCHES = 3;
+const BATCH_SIZE          = parseInt(process.env.BATCH_SIZE           ?? '2');
+const HEADS_UP_DELAY_MS   = parseInt(process.env.HEADS_UP_DELAY_MS    ?? '4000');
+const CALL_STAGGER_MS     = 1200;   // Twilio 1 CPS rule
+const MAX_CALLS_PER_REQUEST = parseInt(process.env.MAX_CALLS_PER_REQUEST ?? '12');
+const MAX_SEARCH_RADIUS_KM  = 40;
+const ESCALATION_BATCHES    = 3;
 
 function twilioClient() {
   return twilio(process.env.TWILIO_ACCOUNT_SID, process.env.TWILIO_AUTH_TOKEN);
 }
+
+// ── In-flight guard: prevent concurrent batch calls for the same request ──────
+
+const dispatchInProgress = new Set<string>();
+const dispatchPending    = new Set<string>();
 
 export async function startDispatch(requestId: string): Promise<void> {
   const db = getDB();
@@ -21,6 +29,23 @@ export async function startDispatch(requestId: string): Promise<void> {
 }
 
 export async function callNextBatch(requestId: string): Promise<void> {
+  if (dispatchInProgress.has(requestId)) {
+    dispatchPending.add(requestId);
+    return;
+  }
+  dispatchInProgress.add(requestId);
+  try {
+    await _callNextBatch(requestId);
+  } finally {
+    dispatchInProgress.delete(requestId);
+    if (dispatchPending.has(requestId)) {
+      dispatchPending.delete(requestId);
+      setImmediate(() => callNextBatch(requestId));
+    }
+  }
+}
+
+async function _callNextBatch(requestId: string): Promise<void> {
   const db = getDB();
   const request = db.prepare('SELECT * FROM requests WHERE id = ?').get(requestId) as BloodRequest | undefined;
   if (!request || request.status !== 'open') return;
@@ -35,6 +60,15 @@ export async function callNextBatch(requestId: string): Promise<void> {
 
   if (confirmedCount >= target) {
     await fillRequest(requestId);
+    return;
+  }
+
+  // Hard cap on total outbound calls per request (D8)
+  const totalCallsEver = (db.prepare(
+    "SELECT COUNT(*) as n FROM call_attempts WHERE request_id = ?"
+  ).get(requestId) as any).n as number;
+  if (totalCallsEver >= MAX_CALLS_PER_REQUEST) {
+    await escalate(requestId, 'max_calls_reached');
     return;
   }
 
@@ -56,7 +90,6 @@ export async function callNextBatch(requestId: string): Promise<void> {
     ).all().map((r: any) => r.donor_id)
   );
 
-  // Donors not yet contacted for this request
   const allDonors = db.prepare(
     'SELECT * FROM donors WHERE opted_out = 0 AND consent = 1'
   ).all() as unknown as Donor[];
@@ -71,19 +104,11 @@ export async function callNextBatch(requestId: string): Promise<void> {
     .sort((a, b) => b.score - a.score);
 
   if (scored.length === 0) {
-    // Check how many batches have been attempted
-    const batchCount = (db.prepare(
-      "SELECT COUNT(DISTINCT started_at) as n FROM call_attempts WHERE request_id = ?"
-    ).get(requestId) as any).n;
-    if (batchCount >= ESCALATION_BATCHES) {
-      await escalate(requestId, 'no_eligible_donors');
-    } else {
-      await escalate(requestId, 'no_eligible_donors');
-    }
+    await escalate(requestId, 'no_eligible_donors');
     return;
   }
 
-  // Check escalation by time for urgent requests
+  // Time-based escalation for urgent requests
   const ageMinutes = (Date.now() - new Date(request.created_at).getTime()) / 60_000;
   if (request.urgency === 'now' && ageMinutes > 20 && confirmedCount < request.units_needed) {
     await escalate(requestId, 'timeout_urgent');
@@ -91,8 +116,32 @@ export async function callNextBatch(requestId: string): Promise<void> {
   }
 
   const toCall = scored.slice(0, slots);
-  for (const { donor } of toCall) {
-    await callDonor(donor, request, hospital);
+
+  // S1: Send all heads-up SMSes in parallel first
+  await Promise.allSettled(toCall.map(({ donor }) => sendHeadsUpSms(donor, request, hospital)));
+
+  // Wait for SMS delivery before the phone rings
+  await new Promise(r => setTimeout(r, HEADS_UP_DELAY_MS));
+
+  // B4: Make calls 1.2 s apart to respect Twilio's 1 CPS rate limit
+  for (let i = 0; i < toCall.length; i++) {
+    if (i > 0) await new Promise(r => setTimeout(r, CALL_STAGGER_MS));
+    await callDonor(toCall[i].donor, request, hospital);
+  }
+}
+
+async function sendHeadsUpSms(donor: Donor, request: BloodRequest, hospital: any): Promise<void> {
+  const body =
+    `URGENT: ${hospital.name} needs ${request.blood_group} blood. ` +
+    `BloodLine will call you shortly.`;
+  try {
+    await twilioClient().messages.create({
+      to: donor.phone,
+      from: process.env.TWILIO_PHONE_NUMBER!,
+      body,
+    });
+  } catch (err) {
+    console.error(`[SMS] heads-up to ${donor.phone} failed:`, err);
   }
 }
 
@@ -106,31 +155,18 @@ async function callDonor(donor: Donor, request: BloodRequest, hospital: any): Pr
 
   broadcastToAll({ type: 'call_attempt_created', attemptId, donorId: donor.id, requestId: request.id });
 
-  // Heads-up SMS ~5 seconds before the call
-  const headsUpText =
-    `URGENT: ${hospital.name} needs ${request.blood_group} blood. BloodLine is calling you now.`;
-  try {
-    await twilioClient().messages.create({
-      to: donor.phone,
-      from: process.env.TWILIO_PHONE_NUMBER!,
-      body: headsUpText,
-    });
-  } catch (err) {
-    console.error(`[SMS] heads-up to ${donor.phone} failed:`, err);
-  }
-
-  const donorTwimlUrl =
-    `${process.env.BASE_URL}/voice/donor-twiml?attemptId=${attemptId}`;
+  const donorTwimlUrl = `${process.env.BASE_URL}/voice/donor-twiml?attemptId=${attemptId}`;
 
   try {
     const call = await twilioClient().calls.create({
-      to: donor.phone,
+      to:   donor.phone,
       from: process.env.TWILIO_PHONE_NUMBER!,
-      url: donorTwimlUrl,
+      url:  donorTwimlUrl,
+      timeLimit: 240,  // D8: 4-minute cap per outbound donor call
       machineDetection: 'Enable',
       asyncAmd: 'true',
       asyncAmdStatusCallback: `${process.env.BASE_URL}/voice/amd-status`,
-      statusCallback: `${process.env.BASE_URL}/voice/call-status`,
+      statusCallback:      `${process.env.BASE_URL}/voice/call-status`,
       statusCallbackEvent: ['initiated', 'ringing', 'answered', 'completed'],
     });
 
@@ -142,7 +178,6 @@ async function callDonor(donor: Donor, request: BloodRequest, hospital: any): Pr
   } catch (err) {
     console.error(`[Call] failed to ${donor.phone}:`, err);
     db.prepare("UPDATE call_attempts SET status = 'no_answer' WHERE id = ?").run(attemptId);
-    // Try next batch
     setImmediate(() => callNextBatch(request.id));
   }
 }
@@ -178,7 +213,7 @@ export async function escalate(requestId: string, reason: string): Promise<void>
 
   try {
     await twilioClient().messages.create({
-      to: hospital.coordinator_phone,
+      to:   hospital.coordinator_phone,
       from: process.env.TWILIO_PHONE_NUMBER!,
       body: summary,
     });
@@ -186,10 +221,9 @@ export async function escalate(requestId: string, reason: string): Promise<void>
     console.error('[Escalation SMS] failed:', err);
   }
 
-  // Also try calling the coordinator
   try {
     await twilioClient().calls.create({
-      to: hospital.coordinator_phone,
+      to:   hospital.coordinator_phone,
       from: process.env.TWILIO_PHONE_NUMBER!,
       twiml: `<Response><Say>This is BloodLine. The ${request.blood_group} blood request could not be fully staffed. ${confirmed} of ${request.units_needed} donors confirmed. Please take over coordination.</Say></Response>`,
     });
@@ -207,9 +241,9 @@ async function callNurseBack(requestId: string): Promise<void> {
 
   try {
     await twilioClient().calls.create({
-      to: phones[0],
+      to:   phones[0],
       from: process.env.TWILIO_PHONE_NUMBER!,
-      url: `${process.env.BASE_URL}/voice/nurse-callback?requestId=${requestId}`,
+      url:  `${process.env.BASE_URL}/voice/nurse-callback?requestId=${requestId}`,
     });
   } catch (err) {
     console.error('[Nurse callback] failed:', err);

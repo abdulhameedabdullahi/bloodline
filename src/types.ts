@@ -63,6 +63,7 @@ export interface CallAttempt {
   condition: string | null;
   decline_reason: string | null;
   eta_minutes: number | null;
+  sms_token: string | null;
   started_at: string;
   ended_at: string | null;
 }

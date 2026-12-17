@@ -3,6 +3,7 @@ import twilio from 'twilio';
 import { getDB } from '../db';
 import { callNextBatch } from '../dispatcher';
 import { broadcastToAll } from '../ws';
+import { resolveAmd } from '../amd';
 
 const router = Router();
 
@@ -89,6 +90,10 @@ router.post('/donor-twiml', validateSignature, (req, res) => {
 
 router.post('/amd-status', validateSignature, (req, res) => {
   const { CallSid, AnsweredBy } = req.body;
+
+  // Unblock the ConversationRelay WebSocket handler waiting for AMD
+  resolveAmd(CallSid, AnsweredBy);
+
   const db = getDB();
   const machineResults = new Set(['machine_start', 'machine_end_beep', 'machine_end_silence', 'machine_end_other', 'fax']);
 

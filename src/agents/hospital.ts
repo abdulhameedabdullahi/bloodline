@@ -46,11 +46,10 @@ export const HOSPITAL_TOOLS: Anthropic.Tool[] = [
   },
   {
     name: 'create_request',
-    description: 'Save the blood request and start the donor dispatcher. Call only after the nurse confirms the readback.',
+    description: 'Save the blood request and start the donor dispatcher. Call only after the nurse confirms the readback. Hospital identity comes from the verified session — do not pass hospital_id.',
     input_schema: {
       type: 'object' as const,
       properties: {
-        hospital_id: { type: 'string' },
         blood_group: { type: 'string', enum: ['O-', 'O+', 'A-', 'A+', 'B-', 'B+', 'AB-', 'AB+'] },
         component: { type: 'string', enum: ['whole_blood', 'packed_cells', 'platelets', 'plasma'] },
         units: { type: 'number', minimum: 1, maximum: 10 },
@@ -58,7 +57,7 @@ export const HOSPITAL_TOOLS: Anthropic.Tool[] = [
         ward: { type: 'string' },
         authorised_by: { type: 'string' },
       },
-      required: ['hospital_id', 'blood_group', 'units', 'urgency', 'ward', 'authorised_by'],
+      required: ['blood_group', 'units', 'urgency', 'ward', 'authorised_by'],
     },
   },
   {
@@ -96,8 +95,8 @@ export const HOSPITAL_TOOLS: Anthropic.Tool[] = [
 
 export type HospitalSession = {
   callerPhone: string;
-  hospitalId?: string;
-  hospitalName?: string;
+  verifiedHospitalId?: string;  // set ONLY after successful PIN verification
+  hospitalName?: string;         // display only; set from phone lookup + confirmed by verify_hospital
   requestId?: string;
 };
 
@@ -125,13 +124,17 @@ export function executeHospitalTool(
       if (!match) {
         return { content: JSON.stringify({ success: false, error: 'Invalid PIN or unregistered number.' }) };
       }
-      session.hospitalId = match.id;
+      session.verifiedHospitalId = match.id;
       session.hospitalName = match.name;
       return { content: JSON.stringify({ success: true, hospital_id: match.id, hospital_name: match.name }) };
     }
 
     case 'create_request': {
-      const { hospital_id, blood_group, component = 'whole_blood', units, urgency, ward, authorised_by } = input;
+      if (!session.verifiedHospitalId) {
+        return { content: JSON.stringify({ success: false, error: 'Hospital not verified. Please provide your PIN first.' }) };
+      }
+      const { blood_group, component = 'whole_blood', units, urgency, ward, authorised_by } = input;
+      const hospital_id = session.verifiedHospitalId;
       const id = uuidv4();
       db.prepare(
         'INSERT INTO requests (id,hospital_id,blood_group,component,units_needed,urgency,ward,authorised_by,status) VALUES (?,?,?,?,?,?,?,?,?)'
@@ -139,7 +142,8 @@ export function executeHospitalTool(
 
       db.prepare(
         'INSERT INTO audit_log (id,event_type,hospital_id,request_id,details) VALUES (?,?,?,?,?)'
-      ).run(uuidv4(), 'request_created', hospital_id, id, JSON.stringify({ blood_group, units, urgency, ward, authorised_by }));
+      ).run(uuidv4(), 'request_created', hospital_id, id,
+        JSON.stringify({ blood_group, units, urgency, ward, authorised_by }));
 
       session.requestId = id;
       broadcastToAll({ type: 'request_created', requestId: id, blood_group, units, urgency });
@@ -147,21 +151,36 @@ export function executeHospitalTool(
     }
 
     case 'update_request': {
+      if (!session.verifiedHospitalId) {
+        return { content: JSON.stringify({ success: false, error: 'Hospital not verified.' }) };
+      }
       const { request_id, units, urgency } = input;
+      const req = db.prepare(
+        "SELECT id FROM requests WHERE id = ? AND hospital_id = ? AND status = 'open'"
+      ).get(request_id, session.verifiedHospitalId) as any;
+      if (!req) return { content: JSON.stringify({ success: false, error: 'Request not found or not yours.' }) };
+
       const parts: string[] = [];
       const vals: any[] = [];
       if (units !== undefined) { parts.push('units_needed = ?'); vals.push(units); }
       if (urgency !== undefined) { parts.push('urgency = ?'); vals.push(urgency); }
       if (!parts.length) return { content: JSON.stringify({ success: false, error: 'Nothing to update.' }) };
       vals.push(request_id);
-      db.prepare(`UPDATE requests SET ${parts.join(', ')} WHERE id = ? AND status = 'open'`).run(...vals);
+      db.prepare(`UPDATE requests SET ${parts.join(', ')} WHERE id = ?`).run(...vals);
       broadcastToAll({ type: 'request_updated', requestId: request_id, units, urgency });
       return { content: JSON.stringify({ success: true }) };
     }
 
     case 'get_status': {
+      if (!session.verifiedHospitalId) {
+        return { content: JSON.stringify({ success: false, error: 'Hospital not verified.' }) };
+      }
       const { request_id } = input;
-      const req = db.prepare('SELECT * FROM requests WHERE id = ?').get(request_id) as any;
+      const req = db.prepare(
+        'SELECT * FROM requests WHERE id = ? AND hospital_id = ?'
+      ).get(request_id, session.verifiedHospitalId) as any;
+      if (!req) return { content: JSON.stringify({ success: false, error: 'Request not found.' }) };
+
       const confirmed = (db.prepare(
         "SELECT COUNT(*) as n FROM call_attempts WHERE request_id = ? AND status = 'confirmed'"
       ).get(request_id) as any).n;
@@ -180,8 +199,16 @@ export function executeHospitalTool(
     }
 
     case 'cancel_request': {
+      if (!session.verifiedHospitalId) {
+        return { content: JSON.stringify({ success: false, error: 'Hospital not verified.' }) };
+      }
       const { request_id } = input;
-      db.prepare("UPDATE requests SET status = 'cancelled' WHERE id = ? AND status = 'open'").run(request_id);
+      const req = db.prepare(
+        "SELECT id FROM requests WHERE id = ? AND hospital_id = ? AND status = 'open'"
+      ).get(request_id, session.verifiedHospitalId) as any;
+      if (!req) return { content: JSON.stringify({ success: false, error: 'Request not found or not yours.' }) };
+
+      db.prepare("UPDATE requests SET status = 'cancelled' WHERE id = ?").run(request_id);
       db.prepare(
         "UPDATE call_attempts SET status = 'cancelled' WHERE request_id = ? AND status IN ('queued','ringing')"
       ).run(request_id);

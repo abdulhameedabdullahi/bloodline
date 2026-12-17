@@ -17,8 +17,13 @@ import {
   type DonorSession,
 } from './donor';
 import { startDispatch } from '../dispatcher';
+import { waitForAmd } from '../amd';
 
 const anthropic = new Anthropic();
+
+const MACHINE_AMD_RESULTS = new Set([
+  'machine_start', 'machine_end_beep', 'machine_end_silence', 'machine_end_other', 'fax',
+]);
 
 function sendToken(ws: WebSocket, token: string, last: boolean): void {
   if (ws.readyState === WebSocket.OPEN) {
@@ -45,7 +50,7 @@ export function handleHospitalRelay(ws: WebSocket): void {
 
     if (msg.type === 'setup') {
       session.callerPhone = msg.from ?? '';
-      // Try to identify hospital by phone number
+
       const db = getDB();
       const hospitals = db.prepare('SELECT * FROM hospitals').all() as any[];
       const hospital = hospitals.find(h => {
@@ -53,12 +58,12 @@ export function handleHospitalRelay(ws: WebSocket): void {
         return phones.includes(session.callerPhone);
       });
 
+      // Set display name only — verifiedHospitalId is set ONLY by verify_hospital tool
+      session.hospitalName = hospital?.name;
+
       const contextMsg = hospital
         ? `[Call started. Caller is from ${hospital.name}. Phone: ${session.callerPhone}. Ask for 4-digit PIN to verify.]`
         : `[Call started. Phone ${session.callerPhone} is NOT registered. Tell the caller this number is not registered and end the call.]`;
-
-      session.hospitalId = hospital?.id;
-      session.hospitalName = hospital?.name;
 
       messages.push({ role: 'user', content: contextMsg });
       await runHospitalTurn(ws, messages, session);
@@ -91,7 +96,6 @@ async function runHospitalTurn(
     const response = await callClaude(HOSPITAL_SYSTEM_PROMPT, messages, HOSPITAL_TOOLS);
     messages.push({ role: 'assistant', content: response.content });
 
-    // Handle tool calls
     if (response.stop_reason === 'tool_use') {
       const toolResults: Anthropic.ToolResultBlockParam[] = [];
 
@@ -106,12 +110,10 @@ async function runHospitalTurn(
       }
 
       messages.push({ role: 'user', content: toolResults });
-      // Recurse to get the spoken response after tool execution
       await runHospitalTurn(ws, messages, session);
       return;
     }
 
-    // Stream text response
     const text = extractText(response.content);
     if (text) sendToken(ws, text, true);
   } catch (err) {
@@ -133,9 +135,6 @@ export function handleDonorRelay(ws: WebSocket): void {
     if (msg.type === 'setup') {
       const callSid: string = msg.callSid ?? '';
 
-      // Wait briefly for AMD to settle before greeting
-      await new Promise(r => setTimeout(r, 1500));
-
       const db = getDB();
       const row = db.prepare(`
         SELECT ca.id, ca.donor_id, ca.request_id, ca.status,
@@ -149,6 +148,7 @@ export function handleDonorRelay(ws: WebSocket): void {
         WHERE ca.twilio_call_sid = ?
       `).get(callSid) as any;
 
+      // AMD callback may have already set voicemail before WS connected
       if (!row || row.status === 'voicemail') {
         endCall(ws);
         return;
@@ -167,9 +167,36 @@ export function handleDonorRelay(ws: WebSocket): void {
         urgency: row.urgency,
       };
 
+      // Wait for async AMD result — up to 4 s, then assume unknown (human)
+      const amdResult = await waitForAmd(callSid, 4000);
+
+      // Re-check status: AMD callback may have fired during the wait
+      const afterAmd = db.prepare('SELECT status FROM call_attempts WHERE id = ?')
+        .get(session.attemptId) as any;
+      if (afterAmd?.status === 'voicemail') {
+        endCall(ws);
+        return;
+      }
+
+      if (MACHINE_AMD_RESULTS.has(amdResult)) {
+        // AMD resolved to machine — hang up and move on
+        db.prepare("UPDATE call_attempts SET status='voicemail', ended_at=datetime('now') WHERE id=?")
+          .run(session.attemptId);
+        setImmediate(() => callNextBatchSafe(session!.requestId));
+        endCall(ws);
+        return;
+      }
+
+      // Human (or unknown after timeout) — start agent
       db.prepare("UPDATE call_attempts SET status = 'talking' WHERE id = ?").run(session.attemptId);
 
-      messages.push({ role: 'user', content: '[Call connected. Start with your opening line.]' });
+      const isUnknown = amdResult === 'unknown';
+      messages.push({
+        role: 'user',
+        content: isUnknown
+          ? `[Call connected. AMD result was 'unknown'. First ask "Is this ${session.donorName}?" and wait for confirmation before the opening line. If not them, apologise and end politely.]`
+          : '[Call connected. Start with your opening line.]',
+      });
       await runDonorTurn(ws, messages, session);
       return;
     }
@@ -222,7 +249,6 @@ async function runDonorTurn(
       messages.push({ role: 'user', content: toolResults });
 
       if (shouldEnd) {
-        // Get a final spoken response then end
         const finalResp = await callClaude(buildDonorSystemPrompt(session), messages, DONOR_TOOLS);
         const text = extractText(finalResp.content);
         if (text) sendToken(ws, text, true);

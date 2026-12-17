@@ -10,6 +10,7 @@ export function getDB(): DatabaseSync {
     _db = new DatabaseSync(dbPath);
     _db.exec("PRAGMA journal_mode = WAL");
     _db.exec("PRAGMA foreign_keys = ON");
+    _db.exec("PRAGMA busy_timeout = 5000");
     migrate(_db);
   }
   return _db;
@@ -120,6 +121,10 @@ function migrate(db: DatabaseSync): void {
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
   `);
+
+  // Additive column migrations (idempotent — catch silently if column already exists)
+  try { db.exec("ALTER TABLE call_attempts ADD COLUMN sms_token TEXT"); } catch {}
+  try { db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_sms_token ON call_attempts(sms_token)"); } catch {}
 }
 
 export default getDB;

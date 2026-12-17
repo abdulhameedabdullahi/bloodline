@@ -1,19 +1,21 @@
 import { useParams } from 'react-router-dom';
 import { useEffect, useState } from 'react';
-import { Navigation, Clock, CheckCircle2, XCircle } from 'lucide-react';
+import { Navigation, Clock, CheckCircle2, XCircle, Loader2 } from 'lucide-react';
 
 type PageState = 'loading' | 'confirmed' | 'declined' | 'error';
+type ActionState = 'idle' | 'pending' | 'done';
+
+const isDemo = import.meta.env.VITE_DEMO_SIMULATION !== 'false';
 
 export function SMSLink() {
   const { token } = useParams<{ token: string }>();
   const [state, setState] = useState<PageState>('loading');
   const [msg, setMsg] = useState('');
-
-  const isDemo = import.meta.env.VITE_DEMO_SIMULATION !== 'false';
+  const [actionState, setActionState] = useState<ActionState>('idle');
+  const [actionMsg, setActionMsg] = useState('');
 
   useEffect(() => {
     if (isDemo) {
-      // Demo: simulate a donor following their SMS link
       setTimeout(() => setState('confirmed'), 800);
       return;
     }
@@ -21,9 +23,41 @@ export function SMSLink() {
     fetch(`/api/donor-link/${token}`)
       .then(r => r.ok ? r.json() : Promise.reject(r.statusText))
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      .then((d: any) => { setState(d.status ?? 'confirmed'); })
+      .then((d: any) => { setState(d.status === 'confirmed' ? 'confirmed' : d.status === 'declined' ? 'declined' : 'confirmed'); })
       .catch(e => { setState('error'); setMsg(String(e)); });
-  }, [token, isDemo]);
+  }, [token]);
+
+  async function handleEnRoute() {
+    if (actionState !== 'idle' || isDemo) return;
+    setActionState('pending');
+    try {
+      const res = await fetch(`/api/donor-link/${token}/arrived`, { method: 'POST' });
+      if (res.ok) {
+        setActionMsg("We've noted you're on your way. Thank you!");
+        setActionState('done');
+      } else {
+        setActionState('idle');
+      }
+    } catch {
+      setActionState('idle');
+    }
+  }
+
+  async function handleCancelDonation() {
+    if (actionState !== 'idle' || isDemo) return;
+    setActionState('pending');
+    try {
+      const res = await fetch(`/api/donor-link/${token}/cancel`, { method: 'POST' });
+      if (res.ok) {
+        setState('declined');
+        setActionState('done');
+      } else {
+        setActionState('idle');
+      }
+    } catch {
+      setActionState('idle');
+    }
+  }
 
   if (state === 'loading') {
     return <Wrapper><Loading /></Wrapper>;
@@ -39,16 +73,47 @@ export function SMSLink() {
         <p className="mt-2 text-sm text-[#94A3B8] text-center">
           Thank you for responding. The hospital has been notified. Please head to the Blood Bank reception when you arrive.
         </p>
-        <div className="mt-6 flex flex-col gap-3 w-full max-w-xs">
-          <a
-            href="https://maps.google.com"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="flex items-center gap-2 justify-center rounded-lg bg-[#3B82F6] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#2563eb] transition-colors"
-          >
-            <Navigation className="h-4 w-4" /> Get directions
-          </a>
-        </div>
+
+        {actionState === 'done' && actionMsg && (
+          <p className="mt-3 text-sm text-[#22C55E] text-center">{actionMsg}</p>
+        )}
+
+        {actionState !== 'done' && (
+          <div className="mt-6 flex flex-col gap-3 w-full max-w-xs">
+            <a
+              href="https://maps.google.com"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="flex items-center gap-2 justify-center rounded-lg bg-[#3B82F6] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#2563eb] transition-colors"
+            >
+              <Navigation className="h-4 w-4" /> Get directions
+            </a>
+
+            {!isDemo && (
+              <>
+                <button
+                  onClick={handleEnRoute}
+                  disabled={actionState === 'pending'}
+                  className="flex items-center gap-2 justify-center rounded-lg border border-[#22C55E]/40 bg-[#22C55E]/10 px-4 py-2.5 text-sm font-medium text-[#22C55E] hover:bg-[#22C55E]/20 transition-colors disabled:opacity-50"
+                >
+                  {actionState === 'pending'
+                    ? <Loader2 className="h-4 w-4 animate-spin" />
+                    : <CheckCircle2 className="h-4 w-4" />}
+                  I'm on my way
+                </button>
+
+                <button
+                  onClick={handleCancelDonation}
+                  disabled={actionState === 'pending'}
+                  className="flex items-center gap-2 justify-center rounded-lg border border-[#64748B]/40 px-4 py-2.5 text-sm text-[#64748B] hover:text-[#94A3B8] transition-colors disabled:opacity-50"
+                >
+                  I can't come anymore
+                </button>
+              </>
+            )}
+          </div>
+        )}
+
         <EtaDisplay />
       </Wrapper>
     );
